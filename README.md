@@ -61,6 +61,10 @@ asyncio.run(main())
 Client connection lifecycle and processor power are separate. `stop()` closes the
 client; it does not power down the processor.
 
+- Long-running consumers can use `await client.start(background=True)` to
+  subscribe while the processor is offline. The client retries initial connection
+  and subsequent disconnects when auto-reconnect is enabled, and retries sessions
+  that accept TCP without completing protocol bootstrap.
 - `await client.power_off()` sends the secured shutdown command and waits for its
   acknowledgement. Concurrent requests share the pending command. Cancelling a
   requesting task does not cancel acknowledgement handling for an already-sent
@@ -72,6 +76,9 @@ client; it does not power down the processor.
 - A successful wake request does **not** mean boot is complete. Connection,
   synchronization, and `runtime.power` provide subsequent readiness feedback.
   Wake-on-LAN requires a configured MAC address.
+- In background mode, the client retries an explicit wake while disconnected
+  until the device is ready or the wake deadline expires. On expiry, power becomes
+  `unknown` and `last_error.kind` records `wake_timeout`.
 - `runtime.power == PowerState.OFF` following `power_off()` means shutdown was
   acknowledged, not that the hardware has already finished powering down. An
   unexplained connection loss is not evidence of acknowledged shutdown.
