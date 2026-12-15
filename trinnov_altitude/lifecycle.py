@@ -45,6 +45,7 @@ class ConnectionErrorKind(str, Enum):
 
     CONNECTION_FAILED = "connection_failed"
     CONNECTION_TIMEOUT = "connection_timeout"
+    WAKE_TIMEOUT = "wake_timeout"
     NOT_CONNECTED = "not_connected"
     OS_ERROR = "os_error"
     UNKNOWN = "unknown"

@@ -71,6 +71,9 @@ class TrinnovAltitudeClient:
     DEFAULT_RECONNECT_INITIAL_BACKOFF = 1.0
     DEFAULT_RECONNECT_MAX_BACKOFF = 30.0
     DEFAULT_RECONNECT_JITTER = 0.2
+    DEFAULT_BOOTSTRAP_SYNC_TIMEOUT = 10.0
+    DEFAULT_WAKE_TIMEOUT = 60.0
+    WAKE_RETRY_INTERVAL = 5.0
     DEFAULT_SELECTOR_CONVERGENCE_TIMEOUT = 5.0
     DEFAULT_SELECTOR_CONVERGENCE_INTERVAL = 0.25
     DEFAULT_RECONCILE_INTERVAL = 30.0
@@ -112,6 +115,8 @@ class TrinnovAltitudeClient:
         wol_port: int = 9,
         wol_interface: str | None = None,
         wol_family: socket.AddressFamily = socket.AF_INET,
+        bootstrap_sync_timeout: float = DEFAULT_BOOTSTRAP_SYNC_TIMEOUT,
+        wake_timeout: float = DEFAULT_WAKE_TIMEOUT,
     ) -> None:
         if mac is not None:
             self.validate_mac(mac)
@@ -126,6 +131,12 @@ class TrinnovAltitudeClient:
         self.wol_port = wol_port
         self.wol_interface = wol_interface.strip() or None if wol_interface is not None else None
         self.wol_family = wol_family
+        if not math.isfinite(bootstrap_sync_timeout) or bootstrap_sync_timeout <= 0:
+            raise ValueError("bootstrap_sync_timeout must be finite and positive")
+        if not math.isfinite(wake_timeout) or wake_timeout <= 0:
+            raise ValueError("wake_timeout must be finite and positive")
+        self._bootstrap_sync_timeout = bootstrap_sync_timeout
+        self._wake_timeout = wake_timeout
 
         self.host = host
         self.port = port
@@ -162,6 +173,9 @@ class TrinnovAltitudeClient:
         self._disconnected_event = asyncio.Event()
         self._disconnected_event.set()
         self._power_off_task: asyncio.Task[None] | None = None
+        self._wake_timer: asyncio.TimerHandle | None = None
+        self._background = False
+        self._bootstrap_deadline: float | None = None
         self._stopping = False
         self._probe_outstanding = False
 
@@ -226,18 +240,24 @@ class TrinnovAltitudeClient:
         """Deregister a callback previously returned by ``register_adapter_callback``."""
         self.deregister_callback(callback)
 
-    async def start(self) -> None:
+    async def start(self, *, background: bool = False) -> None:
+        """Start the session. In background mode, the listener also owns initial bootstrap."""
         if self._listen_task is not None and not self._listen_task.done():
             self._ensure_reconcile_task()
             return
 
         self._stopping = False
-        await self._connect_and_bootstrap()
-        self._listen_task = asyncio.create_task(self._listen_loop())
+        self._background = background
+        if not background:
+            await self._connect_and_bootstrap()
+        self._listen_task = asyncio.create_task(self._listen_loop(connect_first=background))
         self._ensure_reconcile_task()
 
     async def stop(self) -> None:
         self._stopping = True
+        self._background = False
+        if self.runtime.power is PowerState.WAKING:
+            self._set_runtime(power=PowerState.UNKNOWN)
         if self._power_off_task is not None and not self._power_off_task.done():
             self._power_off_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -315,7 +335,7 @@ class TrinnovAltitudeClient:
             "last_connected_at": utc_now(),
         }
         if self.runtime.power is PowerState.OFF:
-            connected_changes["power"] = PowerState.WAKING
+            connected_changes["power"] = PowerState.UNKNOWN
         self._set_runtime(
             **connected_changes,
         )
@@ -329,12 +349,15 @@ class TrinnovAltitudeClient:
         except (exceptions.NotConnectedError, OSError, TimeoutError) as err:
             await self._disconnect_statefully(err)
             raise exceptions.ConnectionFailedError(err) from err
+        if self._background:
+            self._bootstrap_deadline = asyncio.get_running_loop().time() + self._bootstrap_sync_timeout
 
     async def _disconnect_statefully(self, error: Exception | None = None) -> None:
         transport = self._transport
         self._transport = None
 
         self._sync_event.clear()
+        self._bootstrap_deadline = None
         self._probe_outstanding = False
         self.state.reset_runtime_values()
         changes: dict[str, object] = {
@@ -361,15 +384,17 @@ class TrinnovAltitudeClient:
         if transport is not None:
             self._emit("disconnected", None)
 
-    async def _listen_loop(self) -> None:
+    async def _listen_loop(self, *, connect_first: bool = False) -> None:
         try:
+            if connect_first and not await self._attempt_reconnect_until_success(initial=True):
+                return
             while not self._stopping:
                 try:
                     await self._read_and_dispatch()
                 except asyncio.TimeoutError:
                     if self.state.commit_pending_catalogs():
+                        self._update_runtime_from_protocol()
                         self._emit("state_changed", None)
-                        self._mark_ready_when_synced()
                         continue
                     if not await self._handle_read_timeout():
                         continue
@@ -377,7 +402,7 @@ class TrinnovAltitudeClient:
                         exceptions.NotConnectedError("Liveness probe timed out; reconnecting.")
                     ):
                         break
-                except (exceptions.NotConnectedError, OSError) as err:
+                except (exceptions.NotConnectedError, exceptions.ConnectionTimeoutError, OSError) as err:
                     if not await self._reconnect_after(err):
                         break
         except asyncio.CancelledError:
@@ -419,10 +444,8 @@ class TrinnovAltitudeClient:
 
         self._resolve_ack_waiter(message)
         self._probe_outstanding = False
-        self._set_runtime(last_message_at=utc_now())
+        self._update_runtime_from_protocol(last_message_at=utc_now())
         self._emit("received_message", message)
-
-        self._mark_ready_when_synced()
 
     async def _reconnect_after(self, error: Exception) -> bool:
         """Disconnect statefully, then reconnect. Returns False when the loop should stop."""
@@ -461,17 +484,19 @@ class TrinnovAltitudeClient:
         if not waiter.done():
             waiter.set_result(message)
 
-    async def _attempt_reconnect_until_success(self) -> bool:
-        if self._stopping or not self.auto_reconnect:
+    async def _attempt_reconnect_until_success(self, *, initial: bool = False) -> bool:
+        if self._stopping or not (initial or self.auto_reconnect):
             return False
 
         delay = max(0.0, self.reconnect_initial_backoff)
 
-        while not self._stopping and self.auto_reconnect:
+        while not self._stopping:
             try:
                 await self._connect_and_bootstrap()
                 return True
-            except (exceptions.ConnectionFailedError, exceptions.ConnectionTimeoutError):
+            except (exceptions.ConnectionFailedError, exceptions.ConnectionTimeoutError, OSError):
+                if not self.auto_reconnect:
+                    return False
                 capped_delay = min(delay, self.reconnect_max_backoff)
                 jitter_amount = capped_delay * self.reconnect_jitter * self._random()
                 self._emit("reconnect_scheduled", None)
@@ -483,7 +508,20 @@ class TrinnovAltitudeClient:
     async def _read_line(self) -> str:
         if self._transport is None:
             raise exceptions.NotConnectedError()
-        return await self._transport.read_line(timeout=self._read_line_timeout())
+        timeout = self._read_line_timeout()
+        deadline = self._bootstrap_deadline
+        if deadline is None:
+            return await self._transport.read_line(timeout=timeout)
+        loop = asyncio.get_running_loop()
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise exceptions.ConnectionTimeoutError("Timed out waiting for Trinnov protocol bootstrap.")
+        try:
+            return await self._transport.read_line(timeout=remaining if timeout is None else min(timeout, remaining))
+        except asyncio.TimeoutError as err:
+            if loop.time() >= deadline and not self.state.has_pending_catalogs:
+                raise exceptions.ConnectionTimeoutError("Timed out waiting for Trinnov protocol bootstrap.") from err
+            raise
 
     def _read_line_timeout(self) -> float | None:
         """Read timeout for the current cycle, tightened so liveness probes fire on time."""
@@ -601,20 +639,22 @@ class TrinnovAltitudeClient:
         current = previous.with_changes(**changes)
         if current == previous:
             return
+        if current.power is not PowerState.WAKING and self._wake_timer is not None:
+            self._wake_timer.cancel()
+            self._wake_timer = None
         self.runtime = current
         self._emit("runtime_changed", None)
 
-    def _mark_ready_when_synced(self) -> None:
-        if not self.state.synced:
-            return
-        changes: dict[str, object] = {
-            "sync": SyncState.SYNCED,
-            "control": ControlHealth.AVAILABLE,
-        }
-        if self.runtime.power not in {PowerState.OFF, PowerState.READY}:
-            changes["power"] = PowerState.READY
+    def _update_runtime_from_protocol(self, **changes: object) -> None:
+        synced = self.state.synced
+        if synced:
+            self._bootstrap_deadline = None
+            changes["sync"] = SyncState.SYNCED
+            if self.runtime.power is not PowerState.OFF:
+                changes.update(power=PowerState.READY, control=ControlHealth.AVAILABLE)
         self._set_runtime(**changes)
-        self._sync_event.set()
+        if synced:
+            self._sync_event.set()
 
     async def _refresh_authoritative_selectors(self) -> None:
         await self.preset_get()
@@ -643,14 +683,24 @@ class TrinnovAltitudeClient:
         if self.connected and self.state.synced:
             self._set_runtime(power=PowerState.READY)
             return
+        if self._wake_timer is not None:
+            return
+        self._send_wake_packet(self.mac)
+        self._set_runtime(power=PowerState.WAKING)
+        if self._background:
+            loop = asyncio.get_running_loop()
+            now = loop.time()
+            deadline = now + self._wake_timeout
+            self._wake_timer = loop.call_at(min(now + self.WAKE_RETRY_INTERVAL, deadline), self._poll_wake, deadline)
+
+    def _send_wake_packet(self, mac: str) -> None:
         send_magic_packet(
-            self.mac,
+            mac,
             ip_address=self.wol_host,
             port=self.wol_port,
             interface=self.wol_interface,
             address_family=self.wol_family,
         )
-        self._set_runtime(power=PowerState.WAKING)
 
     async def wake(self, shutdown_timeout: float = 60.0) -> None:
         """Send wake only after an earlier accepted shutdown has disconnected."""
@@ -663,6 +713,27 @@ class TrinnovAltitudeClient:
                 raise exceptions.CommandConvergenceTimeoutError("shutdown disconnect before wake", shutdown_timeout) from err
         self.power_on()
 
+    def _poll_wake(self, deadline: float) -> None:
+        """Retry an explicit wake while offline, until bootstrap succeeds or the deadline expires."""
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if now >= deadline:
+            self._set_runtime(
+                power=PowerState.UNKNOWN,
+                last_error=ConnectionErrorInfo(
+                    kind=ConnectionErrorKind.WAKE_TIMEOUT,
+                    message="Timed out waiting for the Trinnov Altitude to become ready after Wake-on-LAN.",
+                    at=utc_now(),
+                ),
+            )
+            return
+        if not self.connected and self.mac is not None:
+            try:
+                self._send_wake_packet(self.mac)
+            except OSError as err:
+                self.logger.debug("Trinnov Wake-on-LAN retry failed: %s", err)
+        self._wake_timer = loop.call_at(min(now + self.WAKE_RETRY_INTERVAL, deadline), self._poll_wake, deadline)
+
     async def power_off(self) -> None:
         """Request acknowledged shutdown, retaining its result if a caller cancels."""
         if self._power_off_task is None or self._power_off_task.done():
@@ -672,7 +743,7 @@ class TrinnovAltitudeClient:
 
     async def _power_off_acknowledged(self) -> None:
         await self._command("power_off_SECURED_FHZMCH48FE", wait_for_ack=True)
-        self._set_runtime(power=PowerState.OFF)
+        self._set_runtime(power=PowerState.OFF, control=ControlHealth.UNAVAILABLE)
 
     def _power_off_finished(self, task: asyncio.Task[None]) -> None:
         # Retrieve errors even if the requesting automation was cancelled.
@@ -912,7 +983,7 @@ class TrinnovAltitudeClient:
 def _connection_error_info(error: Exception) -> ConnectionErrorInfo:
     if isinstance(error, exceptions.ConnectionFailedError):
         kind = ConnectionErrorKind.CONNECTION_FAILED
-    elif isinstance(error, exceptions.ConnectionTimeoutError):
+    elif isinstance(error, (exceptions.ConnectionTimeoutError, TimeoutError)):
         kind = ConnectionErrorKind.CONNECTION_TIMEOUT
     elif isinstance(error, exceptions.NotConnectedError):
         kind = ConnectionErrorKind.NOT_CONNECTED

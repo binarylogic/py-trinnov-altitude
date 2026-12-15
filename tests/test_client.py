@@ -1233,6 +1233,79 @@ async def test_initial_connection_failure_updates_runtime():
 
 
 @pytest.mark.asyncio
+async def test_background_session_retries_cold_start_and_unsynced_connections(monkeypatch):
+    failed = FakeTransport(connect_exception=TimeoutError())
+    silent = FakeTransport()
+    ready = FakeTransport(incoming_lines=synced_lines())
+    client = TrinnovAltitudeClient(
+        host="unused",
+        mac="00:11:22:33:44:55",
+        transport_factory=FakeTransportFactory([failed, silent, ready]),
+        bootstrap_sync_timeout=0.02,
+        read_timeout=None,
+        heartbeat_interval=None,
+        reconnect_initial_backoff=0.0,
+    )
+    monkeypatch.setattr("trinnov_altitude.client.send_magic_packet", lambda *args, **kwargs: pytest.fail("unsolicited wake"))
+    updates = []
+    client.register_adapter_callback(AltitudeStateAdapter(), lambda snapshot, *_: updates.append(snapshot))
+
+    await client.start(background=True)
+    await client.start(background=True)
+    try:
+        await client.wait_synced(timeout=1)
+        assert failed.connect_calls == silent.connect_calls == ready.connect_calls == 1
+        assert silent.close_calls == 1
+        assert any(
+            snapshot.runtime.power is PowerState.UNKNOWN
+            and snapshot.runtime.transport is TransportState.DISCONNECTED
+            and snapshot.runtime.last_error is not None
+            and snapshot.runtime.last_error.kind is ConnectionErrorKind.CONNECTION_TIMEOUT
+            for snapshot in updates
+        )
+        assert all(not snapshot.synced or snapshot.runtime.control is ControlHealth.AVAILABLE for snapshot in updates)
+        assert updates[-1].runtime.power is PowerState.READY
+    finally:
+        await client.stop()
+
+
+@pytest.mark.asyncio
+async def test_background_wake_retries_and_expires_without_bootstrap(monkeypatch):
+    sent = []
+    retry_paused = asyncio.Event()
+    client = TrinnovAltitudeClient(
+        host="unused",
+        mac="00:11:22:33:44:55",
+        transport_factory=lambda: FakeTransport(connect_exception=TimeoutError()),
+        reconnect_initial_backoff=1.0,
+        sleep_func=lambda _: retry_paused.wait(),
+        wake_timeout=0.08,
+    )
+    monkeypatch.setattr(client, "WAKE_RETRY_INTERVAL", 0.01)
+    monkeypatch.setattr("trinnov_altitude.client.send_magic_packet", lambda mac, **kwargs: sent.append(mac))
+
+    await client.start(background=True)
+    try:
+        await asyncio.wait_for(_wait_for(lambda: client.runtime.last_error is not None), timeout=1)
+        assert not sent
+        await client.wake()
+        await client.wake()
+        assert sent == ["00:11:22:33:44:55"]
+        assert client.runtime.power is PowerState.WAKING
+        await asyncio.wait_for(_wait_for(lambda: client.runtime.power is PowerState.UNKNOWN), timeout=1)
+        assert len(sent) >= 2
+        assert client.runtime.last_error is not None
+        assert client.runtime.last_error.kind is ConnectionErrorKind.WAKE_TIMEOUT
+        assert client._wake_timer is None
+        await client.wake()
+        assert client.runtime.power is PowerState.WAKING
+    finally:
+        await client.stop()
+    assert client._wake_timer is None
+    assert client.runtime.power is PowerState.UNKNOWN
+
+
+@pytest.mark.asyncio
 async def test_power_on_marks_waking_without_claiming_connected(monkeypatch):
     sent = []
     client = TrinnovAltitudeClient(host="unused", mac="00:11:22:33:44:55")
@@ -1293,6 +1366,7 @@ async def test_power_off_survives_trailing_messages_and_disconnect():
     await asyncio.wait_for(_wait_for(lambda: client.state.volume == -41.0), timeout=1)
 
     assert client.runtime.power is PowerState.OFF
+    assert client.runtime.control is ControlHealth.UNAVAILABLE
 
     transport.push(None)
     await asyncio.wait_for(_wait_for(lambda: not client.connected), timeout=1)
