@@ -1,5 +1,12 @@
 # Changelog
 
+## [3.4.2](https://github.com/binarylogic/py-trinnov-altitude/compare/v3.4.1...v3.4.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* supervise bootstrap and wake in background sessions ([0c7f242](https://github.com/binarylogic/py-trinnov-altitude/commit/0c7f2424f388e4e8fa2bce44e882fd21c458a57e))
+
 ## [3.4.1](https://github.com/binarylogic/py-trinnov-altitude/compare/v3.4.0...v3.4.1) (2026-09-25)
 
 
